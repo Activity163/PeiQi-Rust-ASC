@@ -42,8 +42,10 @@ struct ListClass {
     /// Optional class list output file. When set, stdout is empty. Existing files are overwritten.
     output: Option<String>,
     /// Maximum entries to return. Defaults to 200. Use with offset to page.
+    #[allow(dead_code)] // read from raw JSON in server::dispatch
     limit: Option<usize>,
     /// Number of entries to skip before returning results. Defaults to 0.
+    #[allow(dead_code)] // read from raw JSON in server::dispatch
     offset: Option<usize>,
 }
 
@@ -61,8 +63,10 @@ struct ListMethod {
     /// Optional method list output file. When set, stdout is empty. Existing files are overwritten.
     output: Option<String>,
     /// Maximum entries to return. Defaults to 200. Use with offset to page.
+    #[allow(dead_code)] // read from raw JSON in server::dispatch
     limit: Option<usize>,
     /// Number of entries to skip before returning results. Defaults to 0.
+    #[allow(dead_code)] // read from raw JSON in server::dispatch
     offset: Option<usize>,
 }
 
@@ -78,8 +82,10 @@ struct ListString {
     /// Optional string list output file. When set, stdout is empty. Existing files are overwritten.
     output: Option<String>,
     /// Maximum entries to return. Defaults to 200. Use with offset to page.
+    #[allow(dead_code)] // read from raw JSON in server::dispatch
     limit: Option<usize>,
     /// Number of entries to skip before returning results. Defaults to 0.
+    #[allow(dead_code)] // read from raw JSON in server::dispatch
     offset: Option<usize>,
 }
 
@@ -104,8 +110,10 @@ struct FindRefs {
     /// Optional reference output file. Existing files are overwritten. Content is also returned.
     output: Option<String>,
     /// Maximum entries to return. Defaults to 200. Use with offset to page.
+    #[allow(dead_code)] // read from raw JSON in server::dispatch
     limit: Option<usize>,
     /// Number of entries to skip before returning results. Defaults to 0.
+    #[allow(dead_code)] // read from raw JSON in server::dispatch
     offset: Option<usize>,
 }
 
@@ -154,8 +162,12 @@ enum RefQuery {
     },
 }
 
+/// Shape used only to generate the `overview` input schema. The call itself is
+/// implemented in `mcp::overview`, which re-parses the same JSON, so these
+/// fields are intentionally not read here.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[allow(dead_code)] // schema-only; overview::run parses the same shape
 struct Overview {
     /// Path to the APK to analyze.
     apk_path: String,
