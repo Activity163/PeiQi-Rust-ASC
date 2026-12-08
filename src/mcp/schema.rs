@@ -251,6 +251,21 @@ impl Query {
         Ok(Self { args })
     }
 
+    /// Drop the CLI `-o <path>` pair, leaving stdout as the only result sink.
+    ///
+    /// The MCP layer always wants the body back so it can page it or count it
+    /// before deciding where to put it. Letting the CLI write directly would
+    /// return an empty stdout and make the response impossible to summarise.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn without_output(mut self) -> Self {
+        if let Some(pos) = self.args.iter().position(|arg| arg == "-o") {
+            if pos + 1 < self.args.len() {
+                self.args.drain(pos..=pos + 1);
+            }
+        }
+        self
+    }
+
     pub(super) fn into_args(self) -> Vec<OsString> {
         self.args
     }

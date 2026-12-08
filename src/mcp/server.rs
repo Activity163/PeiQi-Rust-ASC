@@ -98,7 +98,7 @@ fn dispatch(name: &str, args: Value) -> Result<String, String> {
             .get(OUTPUT_ARG)
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let query = schema::Query::parse(name, args)?;
+        let query = schema::Query::parse(name, args)?.without_output();
         let stdout = schema::execute(query.into_args())?;
         if let Some(path) = output {
             schema::write_text(&path, &stdout)?;
@@ -118,7 +118,9 @@ fn dispatch(name: &str, args: Value) -> Result<String, String> {
         .and_then(Value::as_str)
         .map(str::to_owned);
 
-    let query = schema::Query::parse(name, args)?;
+    // Always collect the body: the MCP layer decides between paging, spilling,
+    // and writing to a caller-supplied path, and each needs the full text.
+    let query = schema::Query::parse(name, args)?.without_output();
     let stdout = schema::execute(query.into_args())?;
 
     // Full-result modes first: an explicit `output` always writes everything.
