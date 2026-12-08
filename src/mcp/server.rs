@@ -7,6 +7,12 @@ use rmcp::{ErrorData, RoleServer, ServerHandler};
 use serde_json::Value;
 
 use super::schema;
+use super::overview;
+
+/// Hints the arguments that change a call's side effects, so annotations can be
+/// computed per request instead of being fixed per tool.
+const OUTPUT_ARG: &str = "output";
+const LIST_TOOLS: [&str; 4] = ["listclass", "listmethod", "liststring", "findrefs"];
 
 pub(super) struct Server {
     tools: Vec<Tool>,
@@ -25,8 +31,12 @@ impl ServerHandler for Server {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("rust_ASC", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-                "Inspect local Android APK files. Calls are stateless. Paths use the server \
-                 filesystem. Output files may be overwritten. Failures return CLI stderr.",
+                "Stateless Android APK inspector. Start with `overview` or `getmanifest`, then \
+                 narrow with `listclass` / `findrefs`, then read code with `getclass`. List tools \
+                 are paged: each returns `total`, `returned`, `offset`, and `next_offset`, so page \
+                 with `offset` instead of asking for everything at once. Paths resolve on the \
+                 server filesystem. Passing `output` writes the result to that file; the call then \
+                 returns the path and entry count instead of the body.",
             )
     }
 
@@ -60,15 +70,11 @@ impl ServerHandler for Server {
             ));
         }
         let args = Value::Object(request.arguments.unwrap_or_default());
-        let query = match schema::Query::parse(&request.name, args) {
-            Ok(query) => query,
-            Err(error) => {
-                return Ok(CallToolResult::error(vec![ContentBlock::text(error)]).into());
-            }
-        };
-        let result = tokio::task::spawn_blocking(move || schema::execute(query)).await;
+        let name = request.name.clone();
+
+        let result = tokio::task::spawn_blocking(move || dispatch(&name, args)).await;
         let result = match result {
-            Ok(Ok(stdout)) => CallToolResult::success(vec![ContentBlock::text(stdout)]),
+            Ok(Ok(text)) => CallToolResult::success(vec![ContentBlock::text(text)]),
             Ok(Err(error)) => CallToolResult::error(vec![ContentBlock::text(error)]),
             Err(error) => CallToolResult::error(vec![ContentBlock::text(format!(
                 "CLI task failed: {error}"
@@ -76,4 +82,77 @@ impl ServerHandler for Server {
         };
         Ok(result.into())
     }
+}
+
+/// Route one tool call. `overview` is computed in-process from the CLI outputs;
+/// everything else forwards to the CLI after taking a page of the result.
+fn dispatch(name: &str, args: Value) -> Result<String, String> {
+    if name == "overview" {
+        return overview::run(args);
+    }
+
+    // `getclass` and `getmanifest` return a single document, so they are not
+    // paged: they either come back inline or spill to `output`.
+    if name == "getclass" || name == "getmanifest" {
+        let output = args
+            .get(OUTPUT_ARG)
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let query = schema::Query::parse(name, args)?;
+        let stdout = schema::execute(query.into_args())?;
+        if let Some(path) = output {
+            schema::write_text(&path, &stdout)?;
+            return Ok(format!(
+                "written: {path}\nbytes: {}\n",
+                stdout.len()
+            ));
+        }
+        return Ok(stdout);
+    }
+
+    debug_assert!(LIST_TOOLS.contains(&name));
+    let limit = args.get("limit").and_then(Value::as_u64).map(|v| v as usize);
+    let offset = args.get("offset").and_then(Value::as_u64).map(|v| v as usize);
+    let output = args
+        .get(OUTPUT_ARG)
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    let query = schema::Query::parse(name, args)?;
+    let stdout = schema::execute(query.into_args())?;
+
+    // Full-result modes first: an explicit `output` always writes everything.
+    if let Some(path) = output {
+        schema::write_text(&path, &stdout)?;
+        return Ok(format!(
+            "written: {path}\ntotal: {}\nbytes: {}\n",
+            stdout.lines().count(),
+            stdout.len()
+        ));
+    }
+
+    let page = schema::paginate(&stdout, limit, offset);
+
+    // A single page can still be enormous when individual entries are long
+    // (deep string literals), so spill in that case too.
+    if schema::should_spill(&page) {
+        let path = spill_path(name);
+        schema::write_text(&path, &stdout)?;
+        return Ok(format!(
+            "total: {}\nwritten: {path}\nbytes: {}\nnote: the result was larger than the inline \
+             limit, so the full listing was written to the path above. Read that file, or narrow \
+             the query with `filter` / `class_name`.\n",
+            stdout.lines().count(),
+            stdout.len()
+        ));
+    }
+
+    Ok(page)
+}
+
+/// Deterministic spill location so repeated calls do not litter unique temp
+/// files. One file per tool keeps concurrent tools from clobbering each other.
+fn spill_path(tool: &str) -> String {
+    let dir = std::env::temp_dir().join("rust_ASC");
+    dir.join(format!("{tool}.txt")).display().to_string()
 }

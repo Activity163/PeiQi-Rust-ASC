@@ -1,4 +1,5 @@
 //! Stdio MCP adapter for the existing command-line interface.
+mod overview;
 mod schema;
 mod server;
 

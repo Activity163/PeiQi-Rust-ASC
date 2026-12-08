@@ -1,10 +1,21 @@
 use std::ffi::OsString;
+use std::fs;
+use std::io;
 use std::process::Command;
 
 use rmcp::model::{Tool, ToolAnnotations};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
+
+/// Results larger than this many bytes are written to a file and summarised
+/// instead of being returned inline, so one call cannot exhaust the context
+/// window of the agent that invoked it.
+const INLINE_BYTE_LIMIT: usize = 96 * 1024;
+
+/// Default page size for list-style tools. A page is small enough to stay
+/// readable while still being useful in one round trip.
+const DEFAULT_LIMIT: usize = 200;
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -30,6 +41,10 @@ struct ListClass {
     thread: Option<usize>,
     /// Optional class list output file. When set, stdout is empty. Existing files are overwritten.
     output: Option<String>,
+    /// Maximum entries to return. Defaults to 200. Use with offset to page.
+    limit: Option<usize>,
+    /// Number of entries to skip before returning results. Defaults to 0.
+    offset: Option<usize>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -45,6 +60,10 @@ struct ListMethod {
     thread: Option<usize>,
     /// Optional method list output file. When set, stdout is empty. Existing files are overwritten.
     output: Option<String>,
+    /// Maximum entries to return. Defaults to 200. Use with offset to page.
+    limit: Option<usize>,
+    /// Number of entries to skip before returning results. Defaults to 0.
+    offset: Option<usize>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -58,6 +77,10 @@ struct ListString {
     thread: Option<usize>,
     /// Optional string list output file. When set, stdout is empty. Existing files are overwritten.
     output: Option<String>,
+    /// Maximum entries to return. Defaults to 200. Use with offset to page.
+    limit: Option<usize>,
+    /// Number of entries to skip before returning results. Defaults to 0.
+    offset: Option<usize>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -80,6 +103,10 @@ struct FindRefs {
     thread: Option<usize>,
     /// Optional reference output file. Existing files are overwritten. Content is also returned.
     output: Option<String>,
+    /// Maximum entries to return. Defaults to 200. Use with offset to page.
+    limit: Option<usize>,
+    /// Number of entries to skip before returning results. Defaults to 0.
+    offset: Option<usize>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -115,15 +142,34 @@ enum RefQuery {
         #[serde(default)]
         fuzzy_class: bool,
     },
+    /// Find classes that directly extend the given class.
+    Extends {
+        /// Dotted name or Dalvik descriptor of the superclass.
+        value: String,
+    },
+    /// Find classes that implement the given interface.
+    Impl {
+        /// Dotted name or Dalvik descriptor of the interface.
+        value: String,
+    },
 }
 
-fn tool<I: JsonSchema + 'static>(name: &'static str, description: &'static str) -> Tool {
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Overview {
+    /// Path to the APK to analyze.
+    apk_path: String,
+    /// Positive worker count. Defaults to available CPU count.
+    thread: Option<usize>,
+}
+
+fn read_only_tool<I: JsonSchema + 'static>(name: &'static str, description: &'static str) -> Tool {
     Tool::new(name, description, serde_json::Map::new())
         .with_input_schema::<I>()
         .with_annotations(
             ToolAnnotations::new()
-                .read_only(false)
-                .destructive(true)
+                .read_only(true)
+                .destructive(false)
                 .idempotent(true)
                 .open_world(false),
         )
@@ -131,26 +177,45 @@ fn tool<I: JsonSchema + 'static>(name: &'static str, description: &'static str) 
 
 pub(super) fn tools() -> Vec<Tool> {
     vec![
-        tool::<GetClass>("getclass", "Decompile one APK class to Java like source."),
-        tool::<ListClass>(
+        read_only_tool::<GetClass>(
+            "getclass",
+            "Decompile one APK class to Java-like source. Returns the full source for one class; \
+             use this after search/listclass to inspect a specific implementation.",
+        ),
+        read_only_tool::<ListClass>(
             "listclass",
-            "List class descriptors from every DEX in an APK.",
+            "List class descriptors from every DEX in an APK. Paged: returns at most `limit` \
+             entries (default 200) plus the total count, so you can page with `offset`.",
         ),
-        tool::<ListMethod>(
+        read_only_tool::<ListMethod>(
             "listmethod",
-            "List defined method descriptors from every DEX in an APK.",
+            "List defined method descriptors from every DEX in an APK. Paged: returns at most \
+             `limit` entries (default 200) plus the total count. Filter with `class_name` or \
+             `filter` to narrow results before paging.",
         ),
-        tool::<ListString>(
+        read_only_tool::<ListString>(
             "liststring",
-            "List string pool values from every DEX in an APK.",
+            "List string pool values from every DEX in an APK. Paged: returns at most `limit` \
+             entries (default 200) plus the total count. Use `filter` to search for URLs, keys, \
+             or other literals.",
         ),
-        tool::<GetManifest>(
+        read_only_tool::<GetManifest>(
             "getmanifest",
-            "Decode AndroidManifest.xml to formatted XML.",
+            "Decode AndroidManifest.xml to formatted XML. Use this first to learn the package \
+             name, activities, permissions, and exported components.",
         ),
-        tool::<FindRefs>(
+        read_only_tool::<FindRefs>(
             "findrefs",
-            "Find methods that reference strings, types, methods, or fields.",
+            "Find classes or methods by cross-reference. Kinds: `string` (who uses a literal), \
+             `type` (who references a type), `method`/`field` (who calls/accesses a member), \
+             `extends`/`impl` (subclasses/implementors). Paged: at most `limit` entries (default \
+             200) plus the total count.",
+        ),
+        read_only_tool::<Overview>(
+            "overview",
+            "Summarise an APK in one call: package name, version, activities, services, \
+             receivers, providers, permissions, DEX count, class count, and native libraries. \
+             Prefer this over several list calls to get oriented quickly.",
         ),
     ]
 }
@@ -168,9 +233,14 @@ impl Query {
             "liststring" => liststring(serde_json::from_value(args).map_err(invalid_args)?),
             "getmanifest" => getmanifest(serde_json::from_value(args).map_err(invalid_args)?),
             "findrefs" => findrefs(serde_json::from_value(args).map_err(invalid_args)?),
+            "overview" => return Err("overview is handled by the MCP layer, not the CLI".to_owned()),
             _ => return Err("unknown tool".to_owned()),
         };
         Ok(Self { args })
+    }
+
+    pub(super) fn into_args(self) -> Vec<OsString> {
+        self.args
     }
 }
 
@@ -252,6 +322,14 @@ fn findrefs(input: FindRefs) -> Vec<OsString> {
             args.push("type".into());
             args.push(value.into());
         }
+        RefQuery::Extends { value } => {
+            args.push("extends".into());
+            args.push(value.into());
+        }
+        RefQuery::Impl { value } => {
+            args.push("impl".into());
+            args.push(value.into());
+        }
         RefQuery::Method {
             name,
             class_name,
@@ -294,11 +372,11 @@ fn push_member(
     }
 }
 
-pub(super) fn execute(query: Query) -> Result<String, String> {
+pub(super) fn execute(args: Vec<OsString>) -> Result<String, String> {
     let executable = std::env::current_exe()
         .map_err(|error| format!("cannot resolve rust_ASC executable: {error}"))?;
     let output = Command::new(executable)
-        .args(query.args)
+        .args(args)
         .output()
         .map_err(|error| format!("cannot start rust_ASC CLI: {error}"))?;
     if output.status.success() {
@@ -312,4 +390,56 @@ pub(super) fn execute(query: Query) -> Result<String, String> {
     } else {
         Err(message.to_owned())
     }
+}
+
+// ---------------------------------------------------------------------------
+// Result shaping
+// ---------------------------------------------------------------------------
+
+/// Page a newline-delimited CLI listing. The CLI always computes the full
+/// result, so the total is exact rather than an estimate.
+pub(super) fn paginate(stdout: &str, limit: Option<usize>, offset: Option<usize>) -> String {
+    let limit = limit.unwrap_or(DEFAULT_LIMIT).max(1);
+    let offset = offset.unwrap_or(0);
+    let lines: Vec<&str> = stdout.lines().collect();
+    let total = lines.len();
+    let start = offset.min(total);
+    let end = (start + limit).min(total);
+    let page = &lines[start..end];
+    let truncated = end < total;
+
+    let mut out = format!(
+        "total: {total}\nreturned: {}\noffset: {start}\ntruncated: {truncated}\n",
+        page.len()
+    );
+    if truncated {
+        out.push_str(&format!(
+            "next_offset: {end}\nhint: call again with offset={end} to continue\n"
+        ));
+    }
+    out.push_str("---\n");
+    for line in page {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Decide whether a listing must be spilled to disk instead of returned inline.
+pub(super) fn should_spill(text: &str) -> bool {
+    text.len() > INLINE_BYTE_LIMIT
+}
+
+/// Write `text` to `path`, creating parent directories when needed.
+pub(super) fn write_text(path: &str, text: &str) -> Result<(), String> {
+    if let Some(parent) = std::path::Path::new(path).parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|error| io_message(parent.display(), &error))?;
+        }
+    }
+    fs::write(path, text).map_err(|error| io_message(path.to_owned(), &error))
+}
+
+fn io_message(target: impl std::fmt::Display, error: &io::Error) -> String {
+    format!("cannot write {target}: {error}")
 }
