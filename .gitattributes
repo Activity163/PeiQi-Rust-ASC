@@ -1,0 +1,7 @@
+# Shell scripts must keep LF so they run on Linux/CI. Without this, a Windows
+# checkout converts them to CRLF and the shebang line fails with
+# "/usr/bin/env: 'bash\r': No such file or directory".
+*.sh text eol=lf
+
+# Keep the PowerShell helper scripts CRLF as Windows tooling expects.
+*.ps1 text eol=crlf

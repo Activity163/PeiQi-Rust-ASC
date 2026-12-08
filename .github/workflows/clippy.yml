@@ -1,0 +1,33 @@
+name: Clippy
+
+on:
+  push:
+    branches:
+      - main
+      - dev
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  clippy:
+    name: clippy (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source and submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      # Existing lint debt is tracked separately, so this gate fails only on
+      # deny-level lints (the `uninit_vec` family) rather than on every style
+      # warning. Once the backlog is burnt down, add `-D warnings` here.
+      - name: Run clippy
+        run: cargo clippy --release --all-targets --locked

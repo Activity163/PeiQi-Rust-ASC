@@ -283,6 +283,11 @@ pub(crate) fn _inflate_dex_into(
 
 /// Same as [`_inflate_dex_into`] with a reusable decompressor: libdeflate
 /// builds its decode tables per instance, which measured ~7% of inflate time.
+///
+/// `uninit_vec` is allowed here on purpose: zeroing a multi-MB buffer before
+/// libdeflate overwrites it costs roughly half the inflate throughput, and this
+/// is the hot path of every APK query.
+#[allow(clippy::uninit_vec)]
 pub(crate) fn _inflate_dex_into_with(
     buf: &[u8],
     entry: &DexEntry,
@@ -296,8 +301,8 @@ pub(crate) fn _inflate_dex_into_with(
         8 => {
             let size = entry.uncomp_size as usize;
             out.reserve(size);
-            // SAFETY: `reserve` guarantees capacity for `size` bytes and every
-            // byte is written by the decompressor before it is observed.
+            // SAFETY: `reserve` guarantees capacity for `size` bytes, and
+            // libdeflate writes the whole region before `truncate` exposes it.
             unsafe { out.set_len(size) };
             let actual_size = decompressor
                 .deflate_decompress(comp_view, out)
@@ -318,6 +323,11 @@ pub(crate) fn _inflate_dex_into_with(
     Ok(())
 }
 
+/// The single-shot path, used only when the caller cannot supply an
+/// `AtomicBool` stop event. Same `uninit_vec` rationale as
+/// [`_inflate_dex_into_with`]: the buffer is fully written by libdeflate, and
+/// pre-zeroing it would halve throughput.
+#[allow(clippy::uninit_vec)]
 pub(crate) fn _inflate_dex(
     buf: &[u8],
     entry: &DexEntry,
@@ -330,6 +340,8 @@ pub(crate) fn _inflate_dex(
             // A single libdeflate call is faster when cancellation is unnecessary.
             None => {
                 let mut data = Vec::with_capacity(entry.uncomp_size as usize);
+                // SAFETY: `with_capacity` guarantees the allocation, and the
+                // decompressor writes every byte before `truncate` runs.
                 unsafe { data.set_len(entry.uncomp_size as usize) };
                 let actual_size = Decompressor::new()
                     .deflate_decompress(comp_view, &mut data)

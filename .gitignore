@@ -9,3 +9,6 @@ debug_out.txt
 rust_output.txt
 target/
 
+# local assistant workspace / notes
+/.workbuddy/
+
