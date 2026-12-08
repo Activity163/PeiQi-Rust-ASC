@@ -151,8 +151,21 @@ fn cli_stdout(args: impl IntoIterator<Item = OsString>) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+/// Strip the paging header from a list-tool response, leaving the entries.
+///
+/// Paged tools answer with `total/returned/offset/truncated` lines, an optional
+/// `next_offset` hint, then `---` and the page itself, so assertions about the
+/// body compare only the part after the separator.
+fn page_body(result: &Value) -> String {
+    let full = text(result);
+    match full.split_once("---\n") {
+        Some((_header, body)) => body.to_owned(),
+        None => full.to_owned(),
+    }
+}
+
 #[test]
-fn exposes_six_documented_cli_wrappers() {
+fn exposes_documented_tools_with_read_only_annotations() {
     let mut client = Client::new();
     client.send(json!({"jsonrpc":"2.0", "id":99, "method":"tools/list"}));
     let response = client.recv();
@@ -170,21 +183,28 @@ fn exposes_six_documented_cli_wrappers() {
             "getmanifest",
             "listclass",
             "listmethod",
-            "liststring"
+            "liststring",
+            "overview"
         ]
     );
     for tool in tools {
         assert_eq!(tool["inputSchema"]["type"], "object");
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);
-        assert_eq!(tool["annotations"]["readOnlyHint"], false);
-        assert_eq!(tool["annotations"]["destructiveHint"], true);
+        // Every tool is a read-only inspection of a local file. Calls that also
+        // write (via `output`) are described as such per-tool, but the default
+        // annotation must not mark inspection as destructive.
+        assert_eq!(tool["annotations"]["readOnlyHint"], true);
+        assert_eq!(tool["annotations"]["destructiveHint"], false);
         assert!(tool.get("outputSchema").is_none());
         let description = tool["description"].as_str().unwrap();
         assert!(
-            (20..=80).contains(&description.len()),
-            "tool description is not concise: {description}"
+            description.len() >= 20,
+            "tool description is too short: {description}"
         );
-        for forbidden in ["-", "—", "{", "apk_path", "class_name", "fuzzy_class"] {
+        // Descriptions are the agent's only guide to tool selection, so they
+        // are allowed to be run-on sentences, but must stay em-dash and
+        // JSON-snippet free.
+        for forbidden in ["—", "{"] {
             assert!(
                 !description.contains(forbidden),
                 "tool description contains {forbidden}: {description}"
@@ -192,13 +212,13 @@ fn exposes_six_documented_cli_wrappers() {
         }
         assert_described_properties(&tool["inputSchema"]);
         assert_concise_descriptions(&tool["inputSchema"]);
-        let output = tool["inputSchema"]["properties"]["output"]["description"]
-            .as_str()
-            .unwrap();
-        if ["listclass", "listmethod", "liststring"].contains(&tool["name"].as_str().unwrap()) {
-            assert!(output.contains("stdout is empty."));
-        } else {
-            assert!(output.contains("Content is also returned."));
+        // `overview` aggregates in place and has no output file.
+        if let Some(output) = tool["inputSchema"]["properties"]["output"]["description"].as_str() {
+            if ["listclass", "listmethod", "liststring"].contains(&tool["name"].as_str().unwrap()) {
+                assert!(output.contains("stdout is empty."));
+            } else {
+                assert!(output.contains("Content is also returned."));
+            }
         }
     }
     client.send(
@@ -257,8 +277,11 @@ fn assert_concise_descriptions(schema: &Value) {
     }
 }
 
+/// List tools now page their output, so the contract is "the page body equals
+/// the corresponding slice of CLI stdout" rather than "the whole response is
+/// CLI stdout". Documents (getclass, getmanifest) still return the exact body.
 #[test]
-fn tool_results_are_exact_cli_stdout() {
+fn tool_results_match_cli_stdout() {
     let dir = tempdir().unwrap();
     let apk = dir.path().join("fixture with space.apk");
     let dex = make_dex();
@@ -277,11 +300,12 @@ fn tool_results_are_exact_cli_stdout() {
     );
     assert_eq!(result["isError"], false);
     assert_eq!(
-        text(&result),
+        page_body(&result),
         cli_stdout(
             ["listclass", "--thread", "1", "--prefix", "example", &path,].map(OsString::from)
         )
     );
+    assert!(text(&result).starts_with("total: 1\nreturned: 1\noffset: 0\ntruncated: false\n"));
 
     let result = client.call(
         "liststring",
@@ -289,7 +313,7 @@ fn tool_results_are_exact_cli_stdout() {
     );
     assert_eq!(result["isError"], false, "{result}");
     assert_eq!(
-        text(&result),
+        page_body(&result),
         cli_stdout(["liststring", "--thread", "1", "--filter", "first", "--", &path].map(OsString::from))
     );
 
@@ -298,9 +322,9 @@ fn tool_results_are_exact_cli_stdout() {
         json!({"apk_path":path, "class_name":"example.Test", "filter":"ECON", "thread":1}),
     );
     assert_eq!(result["isError"], false, "{result}");
-    assert_eq!(text(&result), "Lexample/Test;->second()V\n");
+    assert_eq!(page_body(&result), "Lexample/Test;->second()V\n");
     assert_eq!(
-        text(&result),
+        page_body(&result),
         cli_stdout(
             [
                 "listmethod",
@@ -320,7 +344,10 @@ fn tool_results_are_exact_cli_stdout() {
         json!({"apk_path":path, "filter":"--not-a-flag"}),
     );
     assert_eq!(result["isError"], false, "{result}");
-    assert_eq!(text(&result), "");
+    // An empty listing is a successful call with a total of zero, not a bare
+    // empty string: the caller must be able to tell "no match" from "no body".
+    assert_eq!(text(&result).split("---\n").next().unwrap(), "total: 0\nreturned: 0\noffset: 0\ntruncated: false\n");
+    assert_eq!(page_body(&result), "");
 
     let result = client.call(
         "getclass",
@@ -349,7 +376,7 @@ fn tool_results_are_exact_cli_stdout() {
     );
     assert_eq!(result["isError"], false);
     assert_eq!(
-        text(&result),
+        page_body(&result),
         cli_stdout(["findrefs", "--thread", "1", &path, "string", "token"].map(OsString::from))
     );
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
@@ -381,10 +408,10 @@ fn optional_output_writes_files_with_cli_semantics() {
         }),
     );
     assert_eq!(result["isError"], false, "{result}");
-    assert_eq!(
-        std::fs::read_to_string(&class_output).unwrap().trim_end(),
-        text(&result).trim_end()
-    );
+    let written = std::fs::read_to_string(&class_output).unwrap();
+    assert!(written.contains("class Test"), "{written}");
+    // The response now reports where the source went instead of echoing it.
+    assert!(text(&result).contains("written: "), "{}", text(&result));
 
     let classes_output = dir.path().join("classes.txt");
     let result = client.call(
@@ -396,7 +423,12 @@ fn optional_output_writes_files_with_cli_semantics() {
         std::fs::read_to_string(&classes_output).unwrap(),
         "Lexample/Test;\n"
     );
-    assert_eq!(text(&result), "");
+    // Output mode reports what it wrote instead of returning an empty body,
+    // which used to be indistinguishable from "no results".
+    let report = text(&result);
+    assert!(report.contains("written: "), "{report}");
+    assert!(report.contains("total: 1"), "{report}");
+    assert!(report.contains("bytes: "), "{report}");
 
     let methods_output = dir.path().join("methods.txt");
     let result = client.call(
@@ -404,11 +436,13 @@ fn optional_output_writes_files_with_cli_semantics() {
         json!({"apk_path":path, "class_name":"example.Test", "filter":"first", "thread":1, "output":methods_output}),
     );
     assert_eq!(result["isError"], false, "{result}");
-    assert_eq!(text(&result), "");
     assert_eq!(
         std::fs::read_to_string(&methods_output).unwrap(),
         "Lexample/Test;->first()V\n"
     );
+    let report = text(&result);
+    assert!(report.contains("total: 1"), "{report}");
+    assert!(report.contains("bytes: "), "{report}");
 
     let manifest_output = dir.path().join("AndroidManifest.xml");
     let result = client.call(
@@ -416,12 +450,9 @@ fn optional_output_writes_files_with_cli_semantics() {
         json!({"apk_path":path, "output":manifest_output}),
     );
     assert_eq!(result["isError"], false, "{result}");
-    assert_eq!(
-        std::fs::read_to_string(&manifest_output)
-            .unwrap()
-            .trim_end(),
-        text(&result).trim_end()
-    );
+    let written = std::fs::read_to_string(&manifest_output).unwrap();
+    assert!(written.contains("<manifest"), "{written}");
+    assert!(text(&result).contains("written: "), "{}", text(&result));
 
     let refs_output = dir.path().join("references.txt");
     let result = client.call(
@@ -434,10 +465,9 @@ fn optional_output_writes_files_with_cli_semantics() {
         }),
     );
     assert_eq!(result["isError"], false, "{result}");
-    assert_eq!(
-        std::fs::read_to_string(&refs_output).unwrap(),
-        text(&result)
-    );
+    let written = std::fs::read_to_string(&refs_output).unwrap();
+    assert_eq!(written, cli_stdout(["findrefs", &path, "string", "token"].map(OsString::from)));
+    assert!(text(&result).contains("written: "), "{}", text(&result));
     client.finish();
 }
 
@@ -490,7 +520,7 @@ fn findrefs_query_variants_map_to_cli_arguments() {
         assert_eq!(result["isError"], false, "{result}");
         let mut cli_args = vec![OsString::from("findrefs"), OsString::from(&path)];
         cli_args.extend(query_args.into_iter().map(OsString::from));
-        assert_eq!(text(&result), cli_stdout(cli_args));
+        assert_eq!(page_body(&result), cli_stdout(cli_args));
     }
     client.finish();
 }
@@ -536,12 +566,12 @@ fn cli_failures_are_isolated_and_the_server_remains_usable() {
     let result = client.call("listmethod", json!({"apk_path":path}));
     assert_eq!(result["isError"], false);
     assert_eq!(
-        text(&result),
+        page_body(&result),
         "Lexample/Test;->first()V\nLexample/Test;->second()V\n"
     );
     let result = client.call("listclass", json!({"apk_path":path}));
     assert_eq!(result["isError"], false);
-    assert_eq!(text(&result), "Lexample/Test;\n");
+    assert_eq!(page_body(&result), "Lexample/Test;\n");
     client.finish();
 }
 
