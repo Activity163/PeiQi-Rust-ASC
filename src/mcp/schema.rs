@@ -447,9 +447,43 @@ pub(super) fn paginate(stdout: &str, limit: Option<usize>, offset: Option<usize>
         ));
     }
     out.push_str("---\n");
+    let mut escaped = 0usize;
     for line in page {
-        out.push_str(line);
+        let printable = escape_controls(line);
+        if printable.len() != line.len() {
+            escaped += 1;
+        }
+        out.push_str(&printable);
         out.push('\n');
+    }
+    // Say so explicitly: an agent that sees `\x02` should know it is looking at
+    // an escaped binary string rather than a corrupted response.
+    if escaped > 0 {
+        out.push_str(&format!(
+            "note: {escaped} entries contained non-printable bytes, shown as \\xNN escapes. \
+             The raw bytes are unchanged in the full listing.\n"
+        ));
+    }
+    out
+}
+
+/// Render control characters as `\xNN` so a DEX string pool stays readable.
+///
+/// A large share of real string pools are binary: protobuf buffers, packed
+/// integers, obfuscated blobs. Returned raw they are mostly unreadable and
+/// waste context, since a single such entry is 60 percent control bytes.
+/// Escaping keeps the bytes recoverable while making the shape visible.
+fn escape_controls(line: &str) -> String {
+    if !line.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
+        return line.to_owned();
+    }
+    let mut out = String::with_capacity(line.len() + 8);
+    for character in line.chars() {
+        if (character as u32) < 0x20 || character as u32 == 0x7f {
+            out.push_str(&format!("\\x{:02x}", character as u32));
+        } else {
+            out.push(character);
+        }
     }
     out
 }
@@ -471,4 +505,45 @@ pub(super) fn write_text(path: &str, text: &str) -> Result<(), String> {
 
 fn io_message(target: impl std::fmt::Display, error: &io::Error) -> String {
     format!("cannot write {target}: {error}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{escape_controls, paginate};
+
+    #[test]
+    fn plain_lines_are_untouched() {
+        assert_eq!(escape_controls("Handling gzip response."), "Handling gzip response.");
+        assert_eq!(escape_controls("Lcom/example/Foo;"), "Lcom/example/Foo;");
+    }
+
+    #[test]
+    fn control_bytes_become_readable_escapes() {
+        assert_eq!(escape_controls("\u{2}\u{18}\u{2}"), "\\x02\\x18\\x02");
+        assert_eq!(escape_controls("a\u{0}b"), "a\\x00b");
+        assert_eq!(escape_controls("\u{7f}"), "\\x7f");
+    }
+
+    #[test]
+    fn non_ascii_text_is_preserved() {
+        assert_eq!(escape_controls("中文内容"), "中文内容");
+    }
+
+    #[test]
+    fn paginate_escapes_binary_entries_and_says_so() {
+        let listing = "a\u{2}b\nnormal line\nc\u{3}d\n";
+        let page = paginate(listing, Some(10), Some(0));
+        assert!(page.contains("\\x02"), "control bytes should be escaped: {page}");
+        assert!(page.contains("normal line"));
+        assert!(
+            page.contains("2 entries contained non-printable bytes"),
+            "the reader must be told the output was escaped: {page}"
+        );
+    }
+
+    #[test]
+    fn paginate_stays_quiet_when_nothing_was_escaped() {
+        let page = paginate("one\ntwo\n", Some(10), Some(0));
+        assert!(!page.contains("non-printable"));
+    }
 }

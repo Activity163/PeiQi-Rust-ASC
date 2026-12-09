@@ -139,7 +139,32 @@ note: the result was larger than the inline limit, so the full listing was writt
 这对并行调用很重要：早期版本固定用 `liststring.txt`，两个并发查询会互相踩掉结果。
 指纹只用于在当前进程生命周期内区分调用，不需要跨进程稳定。
 
-### 4.4 效果实测量化
+### 4.4 二进制字符串的净化
+
+DEX 的字符串池里有大量**二进制内容**：protobuf 序列化数据、变长整数、混淆块。
+它们本身完全合法，但直接返回就是一堆不可读的控制字符——实测可达条目的 **48%–74%**。
+
+MCP 层会在分页输出里把这些字符转成 `\xNN` 转义：
+
+```
+\x02\x18\x02
+\x02\x08\x03\x08æ\x01\x18\x002\x020\x01J\x17\x10\x05...
+```
+
+并在末尾说明：
+
+```
+note: 30 entries contained non-printable bytes, shown as \xNN escapes.
+      The raw bytes are unchanged in the full listing.
+```
+
+**为什么不直接丢弃**：丢弃会改变条数和分页偏移，也会掩盖"这里有二进制数据"这个信息。
+转义既保留了字节本身，又让结构可见。
+
+> **落盘文件（`output` / 自动 spill）保留原始字节**，不做转义。
+> 需要精确分析二进制内容时，读文件即可。
+
+### 4.5 效果实测量化
 
 同一份 20 MB APK，改造前后单次响应体积：
 
@@ -150,6 +175,16 @@ note: the result was larger than the inline limit, so the full listing was writt
 | `listclass` | 736,644 B | 11,150 B | **98.5%** |
 
 改造前一次 `listmethod` 会直接撑爆多数模型的上下文窗口；现在稳定在十几 KB。
+
+**超大包压测**（161 MB / 9 DEX / 64,950 类 / 405,465 方法）：
+
+| 调用 | 耗时 | 响应体 |
+|---|---|---|
+| `overview` | 272 ms | 21 KB |
+| `listclass`（一页）| 17 ms | 276 B |
+| `listmethod`（一页）| 76 ms | 482 B |
+| `findrefs string` | 22 ms | — |
+| `getclass` + `focus` | 29 ms | 2.4 KB |
 
 ---
 
@@ -279,12 +314,17 @@ what_is_still_useful: getmanifest (full declared components), liststring on what
 | manifest 组件缺失率 | 声明的组件有多少不在任何 DEX 里 | ≥80% 时才报，判别力极强 |
 | 壳的 native 库 | 如 `libnenn.so`、`libjiagu.so` | 辅助 |
 
-> **实测对照**（同一套工具、两个包）：
+> **实测对照**（同一套工具、三个包）：
 >
 > | APK | 包体积 | 类数 | 组件缺失率 | 判定 |
 > |---|---|---|---|---|
 > | 未加固 | 20 MB | 14,116 | 1 / 33（3%）| 正常，无警告 |
 > | 加固（网易易盾）| 48 MB | 83 | 213 / 213（**100%**）| 加固 |
+> | 带安全库但**未加壳** | 161 MB | 64,950 | 正常 | **不报**（正确）|
+
+**第三行是关键反例**：那个 161 MB 的包带着 `libjybox.so`、`libjypine.so`、`libqyguard.so`
+这类"加固"命名的库，但 9 个 DEX 共 68 MB 真实代码完好——它是运行时保护类，不是壳。
+检测器正确地**没有**报警。若只看库名就下结论就会误判，所以库名只作为辅助信号。
 
 支持识别的壳：网易易盾、腾讯乐固、360 加固、阿里聚安全、梆梆、爱加密、百度加固、
 NAGA、SecNeo、Bangcle 等（类名前缀 + 库名两套签名）。

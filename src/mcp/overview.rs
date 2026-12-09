@@ -104,21 +104,41 @@ fn manifest_components(manifest: &str) -> Vec<String> {
     out
 }
 
-/// Count `classes*.dex` entries without inflating the archive: the local file
-/// headers are enough and keep this O(entries) over the compressed data.
+/// Count `classes*.dex` entries by scanning the archive for their names.
+///
+/// Counting `dex\n` magic in the raw bytes does not work: DEX entries are
+/// usually deflated, so the magic only exists after decompression. A
+/// multidex app with 9 DEX files would report 1 that way.
 fn count_dex_entries(apk_path: &str) -> usize {
     match std::fs::read(apk_path) {
-        Ok(bytes) => bytes
-            .windows(4)
-            .filter(|w| w == b"dex\n")
-            .count()
-            .max(usize::from(has_dex_suffix(&bytes))),
+        Ok(bytes) => count_dex_names(&bytes),
         Err(_) => 0,
     }
 }
 
-fn has_dex_suffix(bytes: &[u8]) -> bool {
-    bytes.windows(4).any(|w| w == b".dex")
+/// The name scan behind `count_dex_entries`, split out so it can be tested
+/// without an APK on disk.
+fn count_dex_names(bytes: &[u8]) -> usize {
+    let mut names: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i + 8 <= bytes.len() {
+        if !bytes[i..].starts_with(b"classes") {
+            i += 1;
+            continue;
+        }
+        let end = bytes[i..]
+            .iter()
+            .position(|&byte| !is_path_byte(byte))
+            .map_or(bytes.len(), |offset| i + offset);
+        if let Ok(name) = std::str::from_utf8(&bytes[i..end]) {
+            // `classes.dex`, `classes2.dex`, ... but not `classes.foo`.
+            if name.ends_with(".dex") && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        i = end.max(i + 1);
+    }
+    names.len()
 }
 
 /// Pull `key="value"` out of a manifest fragment.
@@ -241,4 +261,61 @@ fn package_prefix(descriptor: &str) -> Option<String> {
     }
     let take = segments.len().min(3) - 1;
     Some(segments[..take].join("."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::count_dex_names;
+
+    /// A ZIP central directory stores entry names back to back, separated by
+    /// header bytes that are not path characters. Reproduce that shape: names
+    /// appear once in the local header area and once in the central directory,
+    /// and the count must not double.
+    fn archive(names: &[&str]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for name in names {
+            out.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&[0x14, 0x00]);
+        }
+        // Central directory repeats the names, as a real ZIP does.
+        for name in names {
+            out.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&[0x14, 0x00]);
+        }
+        out
+    }
+
+    #[test]
+    fn counts_every_multidex_entry_once() {
+        let names = [
+            "classes.dex",
+            "classes2.dex",
+            "classes3.dex",
+            "classes4.dex",
+            "classes5.dex",
+            "classes6.dex",
+            "classes7.dex",
+            "classes8.dex",
+            "classes9.dex",
+        ];
+        assert_eq!(count_dex_names(&archive(&names)), 9);
+    }
+
+    #[test]
+    fn ignores_unrelated_dex_like_names() {
+        let bytes = archive(&["classes.dex", "assets/classes.dex.bak", "res/xml/classes.xml"]);
+        assert_eq!(count_dex_names(&bytes), 1);
+    }
+
+    #[test]
+    fn single_dex_archive_counts_one() {
+        assert_eq!(count_dex_names(&archive(&["classes.dex"])), 1);
+    }
+
+    #[test]
+    fn archive_without_dex_counts_zero() {
+        assert_eq!(count_dex_names(&archive(&["AndroidManifest.xml", "res/a.png"])), 0);
+    }
 }
