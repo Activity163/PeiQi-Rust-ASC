@@ -79,13 +79,9 @@ tar --exclude='.git' --exclude='radguard/.git' --exclude='radguard/tests/fixture
 `check.sh` 覆盖的内容与 CI 一致，本地通过后 CI 一般也会通过。完整跑一轮约 **53 秒**。
 所有测试用 `dex_fixture` / `zip_fixture` 在内存里合成 DEX 与 APK，**不需要真实 APK 即可跑全量测试**。
 
-> ⚠️ **脚本没有可执行位，直接 `./scripts/check.sh` 会静默失败**（约 2 ms 就退出，不报错也不测试）。
-> git 只记录可执行位，但仓库里这些文件是 `100644`，检出后是 `-rw-r--r--`。
-> 请统一用 `bash scripts/check.sh` 调用，或先执行一次：
->
-> ```bash
-> chmod +x scripts/*.sh && git update-index --chmod=+x scripts/*.sh
-> ```
+> 脚本的可执行位已固定在仓库里（`100755`），新克隆后可直接 `./scripts/check.sh`。
+> 若从 Windows 检出后发现脚本"秒退且无输出"，说明可执行位丢了，用
+> `bash scripts/check.sh` 兜底，或执行一次 `git update-index --chmod=+x scripts/*.sh`。
 
 > 唯一的测试前置条件：`src/asc_core/utils/decompiler.rs` 里用 `include_bytes!` 引用了
 > `radguard/tests/fixtures/sample.dex`，这个文件必须存在于磁盘上，否则**编译阶段**就会失败。
