@@ -11,6 +11,7 @@ use std::ffi::OsString;
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::packer;
 use super::schema;
 
 #[derive(Deserialize)]
@@ -68,8 +69,10 @@ pub(super) fn run(args: Value) -> Result<String, String> {
         out.push_str(&format!("  {name}\n"));
     }
 
+    // One archive scan serves both the inventory and packer detection.
+    let libs = native_libs(&args.apk_path);
     out.push_str("\nnative_libs:\n");
-    for name in native_libs(&args.apk_path) {
+    for name in &libs {
         out.push_str(&format!("  {name}\n"));
     }
 
@@ -78,7 +81,27 @@ pub(super) fn run(args: Value) -> Result<String, String> {
         out.push_str(&format!("  {count:>5}  {prefix}\n"));
     }
 
+    // A packed APK otherwise looks like a small, healthy app. Say so here,
+    // before the caller spends round trips on classes that cannot be read.
+    if let Some(detected) = packer::detect(&class_lines, &libs) {
+        let components = manifest_components(&manifest);
+        let missing = packer::missing_component_share(&components, &class_lines);
+        out.push_str(&packer::warning(&detected, class_lines.len(), missing));
+    }
+
     Ok(out)
+}
+
+/// Every component the manifest declares, as dot names.
+///
+/// These are what the app claims to ship. Comparing them against the DEX is
+/// the packer signal that works without knowing the packer.
+fn manifest_components(manifest: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for tag in ["<activity", "<service", "<receiver", "<provider"] {
+        out.extend(collect_attr(manifest, tag, "android:name"));
+    }
+    out
 }
 
 /// Count `classes*.dex` entries without inflating the archive: the local file
@@ -139,8 +162,13 @@ fn push_section(out: &mut String, manifest: &str, tag: &str, key: &str, cap: usi
     }
 }
 
-/// List `lib/<abi>/*.so` names by scanning the central directory name field.
+/// List `lib/<abi>/*.so` names by scanning the archive for path-like strings.
 /// This avoids a full unzip, which matters for multi-hundred-MB APKs.
+///
+/// The filename in a ZIP central directory is not NUL terminated: it is
+/// followed by a fixed-size extra field and a comment, so scanning to NUL runs
+/// past the name and never matches `.so`. Bounding by "characters a path can
+/// contain" instead lands exactly on the end of the entry name.
 fn native_libs(apk_path: &str) -> Vec<String> {
     let Ok(bytes) = std::fs::read(apk_path) else {
         return Vec::new();
@@ -151,7 +179,7 @@ fn native_libs(apk_path: &str) -> Vec<String> {
         if &bytes[i..i + 4] == b"lib/" {
             let end = bytes[i..]
                 .iter()
-                .position(|&b| b == 0 || b == b'\n')
+                .position(|&b| !is_path_byte(b))
                 .map_or(bytes.len(), |offset| i + offset);
             if let Ok(name) = std::str::from_utf8(&bytes[i..end]) {
                 if name.ends_with(".so") {
@@ -168,6 +196,12 @@ fn native_libs(apk_path: &str) -> Vec<String> {
     }
     out.sort();
     out
+}
+
+/// Bytes that can appear inside a ZIP entry path. Anything else ends the name:
+/// the central directory header that follows starts with control bytes.
+fn is_path_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-' | b'+' | b'~')
 }
 
 /// `lib/arm64-v8a/libfoo.so` -> `libfoo.so (arm64-v8a)`.

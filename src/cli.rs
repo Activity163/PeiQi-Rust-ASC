@@ -30,6 +30,97 @@ fn _format_class_name(name: &str) -> Result<String, String> {
     Ok(name)
 }
 
+/// Fail early, and clearly, when the APK cannot be read at all.
+///
+/// The class lookup path collapses every I/O failure into `None`, which the
+/// caller then reports as a missing class. Distinguishing the two here keeps
+/// the error actionable: a wrong path is a very different fix from a wrong
+/// class name.
+fn _require_readable_apk(apk_path: &str) -> Result<(), String> {
+    let metadata = fs::metadata(apk_path).map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound => format!(
+            "APK not found: {apk_path}\n\
+             hint: the path is resolved on the machine running this tool, not on the client. \
+             Check the path and that the file is reachable from here."
+        ),
+        io::ErrorKind::PermissionDenied => format!(
+            "APK is not readable: {apk_path}\n\
+             hint: check file permissions for the user running this tool."
+        ),
+        _ => format!("cannot open APK {apk_path}: {error}"),
+    })?;
+    if metadata.is_dir() {
+        return Err(format!(
+            "APK path is a directory: {apk_path}\n\
+             hint: pass the .apk file itself, not the folder containing it."
+        ));
+    }
+    if metadata.len() == 0 {
+        return Err(format!(
+            "APK is empty: {apk_path}\n\
+             hint: the file is 0 bytes, so the download or copy did not complete."
+        ));
+    }
+    Ok(())
+}
+
+/// Name the packer wrapping this APK, if it can be told cheaply.
+///
+/// Called only after a class lookup fails, so it must not cost more than the
+/// failed lookup did. Packer stub names live in a tiny DEX, so a class scan
+/// would still be fast there, but on a healthy 14k class app it would be pure
+/// waste. The native library inventory is a bounded archive scan and is enough
+/// to trigger the full check only when something already looks packed.
+fn _packer_hint(apk_path: &str) -> Option<&'static str> {
+    const CLASS_SIGNATURES: &[(&str, &str)] = &[
+        ("Lcom/netease/dexshell", "NetEase Yidun (dexshell)"),
+        ("Lcom/tencent/StubShell", "Tencent Legu"),
+        ("Lcom/qihoo/util", "Qihoo 360 Jiagu"),
+        ("Lcom/stub/StubApp", "Qihoo 360 Jiagu"),
+        ("Lcom/baidu/protect", "Baidu Protect"),
+        ("Lcom/ali/mobisecenhance", "Alibaba AliProguard"),
+        ("Lcom/secneo/apkwrapper", "SecNeo"),
+        ("Ls/h/e/l/l", "Ijiami"),
+    ];
+    const LIB_SIGNATURES: &[(&str, &str)] = &[
+        ("libnenn.so", "NetEase Yidun"),
+        ("libjiagu.so", "Qihoo 360 Jiagu"),
+        ("libshella.so", "Bangcle"),
+        ("libDexHelper.so", "NAGA DexHelper"),
+        ("libmobisec.so", "Alibaba AliProguard"),
+        ("libtup.so", "Tencent Legu"),
+    ];
+
+    // Cheap pass: a packer library in the archive is conclusive enough to name
+    // a packer without inflating anything.
+    if let Ok(bytes) = fs::read(apk_path) {
+        for (lib, name) in LIB_SIGNATURES {
+            if bytes
+                .windows(lib.len())
+                .any(|window| window == lib.as_bytes())
+            {
+                return Some(name);
+            }
+        }
+    }
+
+    // Only now pay for a class listing, and only when the DEX is small enough
+    // that a full list is cheap. A stub DEX is a few dozen KB.
+    let classes = _list_all_classes(apk_path)?;
+    if classes.len() > 2000 {
+        return None;
+    }
+    CLASS_SIGNATURES
+        .iter()
+        .find(|(prefix, _)| classes.iter().any(|class| class.starts_with(prefix)))
+        .map(|(_, name)| *name)
+}
+
+/// Every class descriptor in the APK, or `None` when the archive cannot be read.
+fn _list_all_classes(apk_path: &str) -> Option<Vec<String>> {
+    ApkHandler::new(apk_path, false, 1).list_classes(None).ok()
+}
+
 fn _normalize_class_query(name: Option<&str>, fuzzy: bool) -> Result<Option<String>, String> {
     let Some(name) = name else {
         return Ok(None);
@@ -140,10 +231,25 @@ fn _handle_getclass(args: &ArgMatches) -> Result<(), String> {
     let debug = args.get_flag("debug");
     let thread = _get_worker_count(args)?;
 
+    // Check the file first. `get_class_dex` reports "not found" for any failure
+    // to open the archive, so without this an unreadable path masquerades as a
+    // missing class and sends the caller hunting for the wrong problem.
+    _require_readable_apk(apk_path)?;
+
     let apk_handler = ApkHandler::new(apk_path, debug, thread);
-    let (dex_name, dex_buf) = apk_handler
-        .get_class_dex(&dalvik_class)
-        .ok_or_else(|| format!("Class {dalvik_class} not found in APK."))?;
+    let (dex_name, dex_buf) = apk_handler.get_class_dex(&dalvik_class).ok_or_else(|| {
+        // A packed APK explains the miss: the class exists in the app, but its
+        // code is encrypted and only present after unpacking at runtime.
+        match _packer_hint(apk_path) {
+            Some(packer) => format!(
+                "Class {dalvik_class} not found in APK.\n\
+                 likely cause: this APK is packed with {packer}, so only the stub loader is present \
+                 in the DEX. Business classes are decrypted at runtime and are not statically \
+                 visible. `overview` reports the same finding."
+            ),
+            None => format!("Class {dalvik_class} not found in APK."),
+        }
+    })?;
     let t_hit_end = Instant::now();
     let source_code = AscHandler::new(debug).getclass(&dex_buf, &dalvik_class);
     let t_end = Instant::now();

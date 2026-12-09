@@ -247,6 +247,50 @@ package_prefixes (top subpackages, class counts):
 
 一次 `overview`（约 3 KB、45 ms）可以替代 3–4 次其他调用。
 
+### 6.1 加固（加壳）APK 的识别
+
+这是 `overview` 最重要的一项保护。加固包会**伪装成健康的小 App**：manifest 正常、
+`classes.dex` 存在、几十个类可能看起来也正常。但真实业务代码是运行时解密加载的，
+静态一个字节都看不到。
+
+不加提示的话，agent 会照着 manifest 里 200 多个组件名去 `getclass`，然后**全部失败**。
+
+`overview` 在检测到加固时，会在末尾追加警告块：
+
+```
+!! PACKED APK — the code below is a stub loader, not the app
+packer: NetEase Yidun (dexshell)
+evidence: 13 stub classes under com/netease/dexshell
+missing_components: 100% of manifest components are not defined in any DEX
+stub_class_count: 83 (real code is decrypted at runtime and cannot be read statically)
+what_this_means: listclass/listmethod/getclass only see the packer stub. `not found` for a
+  business class does not mean the class is absent from the app, only that it is not
+  statically visible. Decompiling this APK requires unpacking first (dump the DEX from a
+  running process), which is outside what these tools do.
+what_is_still_useful: getmanifest (full declared components), liststring on what the stub
+  holds, and the native library inventory.
+```
+
+**检测依据**（按可靠性排序）：
+
+| 信号 | 说明 | 可靠性 |
+|---|---|---|
+| 壳的类名前缀 | 如 `com/netease/dexshell`、`com/tencent/StubShell` | 决定性 |
+| manifest 组件缺失率 | 声明的组件有多少不在任何 DEX 里 | ≥80% 时才报，判别力极强 |
+| 壳的 native 库 | 如 `libnenn.so`、`libjiagu.so` | 辅助 |
+
+> **实测对照**（同一套工具、两个包）：
+>
+> | APK | 包体积 | 类数 | 组件缺失率 | 判定 |
+> |---|---|---|---|---|
+> | 未加固 | 20 MB | 14,116 | 1 / 33（3%）| 正常，无警告 |
+> | 加固（网易易盾）| 48 MB | 83 | 213 / 213（**100%**）| 加固 |
+
+支持识别的壳：网易易盾、腾讯乐固、360 加固、阿里聚安全、梆梆、爱加密、百度加固、
+NAGA、SecNeo、Bangcle 等（类名前缀 + 库名两套签名）。
+
+**没有检测到加固时不会输出任何额外内容**，正常包的输出保持干净。
+
 ---
 
 ## 7. `findrefs`：交叉引用
@@ -384,7 +428,7 @@ package androidx.appcompat.app;
 ## 9. 推荐分析流程
 
 ```
-1. overview                → 知道包名、组件、混淆程度
+1. overview                → 知道包名、组件、混淆程度，以及「是否加固」
 2. getmanifest             → 需要完整清单或深层 intent-filter 时
 3. findrefs                → 从"线索"入手：URL、密钥、方法名、接口实现
 4. listclass --prefix      → 锁定业务包
@@ -392,6 +436,11 @@ package androidx.appcompat.app;
 ```
 
 **原则：从聚合到具体，每次调用都要能缩小范围。** 不要在第 1 步就 `listmethod` 全量。
+
+> **第 1 步如果看到 `!! PACKED APK`，就到此为止。**
+> 后面的步骤对这个包没有意义——`listclass` / `getclass` 只能看到壳。
+> 这时应该改用 `getmanifest` 看声明结构、`liststring` 看壳里残留的线索，
+> 或者转向动态脱壳。继续硬查只会得到一连串 `not found`。
 
 ### 实战示例：追踪网络请求
 
@@ -416,15 +465,25 @@ package androidx.appcompat.app;
 
 ## 10. 错误处理
 
-失败时返回 `isError: true`，`text` 字段是 CLI 的 stderr：
+失败时返回 `isError: true`，`text` 字段是 CLI 的 stderr。
+
+**错误信息带可执行的下一步**，因为 agent 拿到裸报错不知道该往哪修：
 
 | 场景 | 返回 |
 |---|---|
-| 文件不存在 | `Error: cannot open APK: No such file or directory (os error 2)` |
+| APK 路径不存在 | `APK not found: /path/x.apk` + `hint: the path is resolved on the machine running this tool, not on the client...` |
+| 路径是目录 | `APK path is a directory: /path/x` + `hint: pass the .apk file itself, not the folder...` |
+| APK 是 0 字节 | `APK is empty: ...` + `hint: the file is 0 bytes, so the download or copy did not complete.` |
+| 权限不足 | `APK is not readable: ...` + `hint: check file permissions...` |
+| 类不存在（**加固包**）| `Class Lx; not found in APK.` + `likely cause: this APK is packed with <壳名>, so only the stub loader is present...` |
+| 类不存在（正常包）| `Class Lx; not found in APK.` |
 | 参数非法 | `invalid arguments: unknown field 'bogus', expected one of ...` |
-| 类不存在 | `Error: Class Lcom/x/Y; not found in APK.` |
 
 一次调用失败不影响后续调用，服务保持可用。
+
+> **关于"文件不存在"的历史问题**：早期版本里，`getclass` 对"文件打不开"和"类不存在"
+> 会返回**同一句** `Class Lx; not found in APK.`，因为底层把 I/O 错误直接丢成了 `None`。
+> 结果是把"路径写错"误导成"类名写错"，方向完全跑偏。现在前置校验会明确区分四类文件问题。
 
 ---
 
@@ -452,8 +511,12 @@ rust_ASC export app.apk output_dir
 3. **`extends` / `impl` 不支持 `fuzzy_class`**：需要精确类名或描述符。
 4. **字符串查询大小写敏感**：`findrefs string` 区分大小写；
    `liststring --filter` 不区分。两者行为不同，注意区分。
-5. **输出文件名固定**：自动落盘使用 `/tmp/rust_ASC/<tool>.txt`，
-   并发调用同一工具会互相覆盖。
+5. **加固 APK 无法静态分析**：这是工具的本质限制，不是 bug。加固包的代码在运行时
+   解密，静态只能看到壳。`overview` 会明确告警，但工具本身**不提供脱壳能力**。
+   需要脱壳请用动态方案（Frida dump DEX 等），脱壳后再用本工具分析。
+6. **加固检测基于签名**：只认识清单里列出的那批壳。如果遇到未知壳、
+   或者 RASP 类保护（只保护不加密），可能不会告警。此时可人工核对：
+   `listclass` 的类数是否远小于 manifest 声明的业务规模。
 
 ---
 
