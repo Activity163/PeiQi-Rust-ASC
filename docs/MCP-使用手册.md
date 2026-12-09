@@ -462,8 +462,15 @@ package androidx.appcompat.app;
 
 | 类 | 完整大小 | `focus` 后 | 降幅 |
 |---|---|---|---|
+| `BoosterEngine`（focus: `stopVpn`）| 320 KB | 6.1 KB | **98.1%** |
+| `BoosterEngine`（focus: `startVpn`）| 320 KB | 32.9 KB | **89.7%** |
+| `BoosterEngine`（focus: `initSdk`）| 320 KB | 34.7 KB | 89.2% |
 | `AppCompatDelegateImpl`（focus: `dispatchKeyEvent`）| 91 KB | 4.5 KB | **95.1%** |
 | 同上（focus: `findViewById`，命中 8 个方法）| 91 KB | 18 KB | 79.8% |
+
+> **`focus` 只在 MCP 层可用，CLI 的 `getclass` 没有这个参数**（传 `--focus` 会报
+> `unexpected argument`）。想用这个能力必须走 `rust_ASC mcp`。
+> 实测一个 320 KB / 244 方法的类，指定 `stopVpn` 后只剩 6 KB，且耗时不变（46–53 ms）。
 
 ### 什么时候用
 
