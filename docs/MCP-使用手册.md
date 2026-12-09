@@ -73,7 +73,10 @@ cargo build --release --locked
 | `listmethod` | 列所有已定义方法 | **分页** |
 | `liststring` | 列字符串池 | **分页** |
 | `findrefs` | 交叉引用查找 | **分页** |
-| `getclass` | 反编译单个类 | 全文源码 |
+| `getclass` | 反编译单个类；`focus` 可只留相关方法 | 全文源码 |
+
+`listclass` / `listmethod` / `liststring` / `findrefs` 四个列表工具支持 `limit` / `offset` 分页（详见第 4 章）。
+`getclass` 是单文档工具，不分页，但支持 `focus` 做方法级过滤（详见第 8 章）。
 
 ---
 
@@ -119,13 +122,22 @@ Lcom/example/Main;->onCreate(Landroid/os/Bundle;)V
 而是写入临时文件：
 
 ```
-total: 146968
-written: /tmp/rust_ASC/liststring.txt
-bytes: 3655063
+total: 13578
+written: /tmp/rust_ASC/liststring-44c5e322daffcd3a.txt
+bytes: 601609
 note: the result was larger than the inline limit, so the full listing was written to the path above.
 ```
 
 此时应读取该文件，或者加 `filter` 缩小查询。
+
+**文件名带查询指纹。** 路径形如 `liststring-<hash>.txt`，hash 由该次调用的查询参数算出，
+因此：
+
+- 同一查询重跑 → 落到同一个文件（覆盖写，不堆积垃圾）
+- 不同查询 → 落到不同文件，**不会互相覆盖**
+
+这对并行调用很重要：早期版本固定用 `liststring.txt`，两个并发查询会互相踩掉结果。
+指纹只用于在当前进程生命周期内区分调用，不需要跨进程稳定。
 
 ### 4.4 效果实测量化
 
@@ -279,9 +291,97 @@ classes.dex | Lcn/com/chinatelecom/account/sdk/ui/PrivacyWebviewActivity; extend
 
 > `extends` / `impl` 在早期 MCP 版本中不可用（仅 CLI 有），现已补齐。
 
+### 输出格式：方法带完整签名
+
+`method` / `field` 查询的每行由三段组成：
+
+```
+<dex> | <引用方完整描述符> | matched=(<被引用的目标>; ...)
+```
+
+这里的关键是**方法描述符带完整 Dalvik 签名**，格式为 `类;->方法名(参数)返回类型`：
+
+```
+classes.dex | La/a/a/a/b/g/a;->onCreate(Landroid/os/Bundle;)V | matched=(Landroid/app/Activity;->onCreate(Landroid/os/Bundle;)V; ...)
+classes.dex | La/a$a;-><init>(Le/d;Ljava/lang/String;)V | matched=(Ljava/lang/Object;-><init>()V)
+classes.dex | La/a$b;-><init>()V | matched=(Ljava/lang/Object;-><init>()V)
+```
+
+早期版本丢掉了签名，只输出 `La/a/a/a/b/a;-><init>`。后果是**重载无法区分**——上面两个 `<init>` 会变成两条一模一样的字符串，既没法判断是哪一行被引用，也没法把它交给 `getclass` 定位。
+
+有了签名后可以直接链式使用：
+
+```
+1. findrefs method <init>        → 得到 La/a$a;-><init>(Le/d;Ljava/lang/String;)V
+2. getclass  La/a/a/a/b/a;       → 反编译该类
+3. getclass  ... focus=<符号>    → 只看相关方法
+```
+
+> 复制描述符时**连同分号一起复制**（`La/a/a/a/b/a;`）。`getclass` 同时接受点号类名（`a.a.a.a.b.a`）和 Dalvik 描述符（`La/a/a/a/b/a;`），但描述符是零歧义的。
+
 ---
 
-## 8. 推荐分析流程
+## 8. `getclass` 的 `focus`：只看你关心的那个方法
+
+一个类反编译出来常有几十到上百 KB。真正要看的往往只是其中两三个方法，其余全是不相关的噪音。
+
+`focus` 参数让 `getclass` 只保留**方法体里出现过指定字符串**的方法：
+
+```json
+{
+  "apk_path": "/path/app.apk",
+  "class_name": "Landroidx/appcompat/app/AppCompatDelegateImpl;",
+  "focus": "dispatchKeyEvent"
+}
+```
+
+返回：
+
+```
+focus: dispatchKeyEvent
+matched_methods: 1
+dropped_methods: 99
+---
+package androidx.appcompat.app;
+ class AppCompatDelegateImpl extends ... {
+    /* 类头与全部字段都保留 */
+    ...
+    public boolean dispatchKeyEvent(android.view.KeyEvent p1)
+    {
+        ...
+    }
+}
+```
+
+### 规则
+
+- **匹配方式**：大小写敏感的**纯子串**匹配，逐方法判定。命中一个方法不会带出无关方法。
+- **始终保留**：包名行、类声明行、全部字段声明。这些是理解命中方法的上下文，体积也小。
+- **注解跟随方法**：`@Signature(...)` 这类注解行会跟着它的方法一起输出。
+- **能匹配什么**：任意字符串——字符串常量片段、字段名、方法名、类型名皆可。
+- **无命中时**：不返回空页面，而是给一句提示，建议先用 `findrefs` 定位符号在哪个类。
+
+### 实测效果
+
+| 类 | 完整大小 | `focus` 后 | 降幅 |
+|---|---|---|---|
+| `AppCompatDelegateImpl`（focus: `dispatchKeyEvent`）| 91 KB | 4.5 KB | **95.1%** |
+| 同上（focus: `findViewById`，命中 8 个方法）| 91 KB | 18 KB | 79.8% |
+
+### 什么时候用
+
+- ✅ 已经从 `findrefs` 知道符号名，想看在某个类里的具体用法
+- ✅ 追踪一个字符串常量（URL、key）被哪个方法处理
+- ✅ 大类里只关心个别方法，不想让 90 KB 的无关代码占满上下文
+
+- ❌ 第一次看这个类、需要整体结构 → 不要传 `focus`
+- ❌ 符号在别的类里 → 先用 `findrefs`，否则只会得到"无命中"提示
+
+> **`focus` 的输出含 `matched_methods` / `dropped_methods` 两个计数**，用它们判断过滤是否合理：`matched_methods` 太大（比如 50）说明关键词太宽泛；为 0 说明关键词错了或符号不在这个类。
+
+---
+
+## 9. 推荐分析流程
 
 ```
 1. overview                → 知道包名、组件、混淆程度
@@ -314,7 +414,7 @@ classes.dex | Lcn/com/chinatelecom/account/sdk/ui/PrivacyWebviewActivity; extend
 
 ---
 
-## 9. 错误处理
+## 10. 错误处理
 
 失败时返回 `isError: true`，`text` 字段是 CLI 的 stderr：
 
@@ -328,7 +428,7 @@ classes.dex | Lcn/com/chinatelecom/account/sdk/ui/PrivacyWebviewActivity; extend
 
 ---
 
-## 10. 与 CLI 的关系
+## 11. 与 CLI 的关系
 
 MCP 是 CLI 的**薄适配层**：每次工具调用派生一个 CLI 子进程。
 好处是行为与命令行严格一致；代价是无法跨调用缓存状态。
@@ -345,7 +445,7 @@ rust_ASC export app.apk output_dir
 
 ---
 
-## 11. 已知限制
+## 12. 已知限制
 
 1. **无跨调用缓存**：每次调用重新 mmap + 解析。
 2. **无 `export` 工具**：MCP 只有查询能力，没有批量导出。
@@ -357,7 +457,7 @@ rust_ASC export app.apk output_dir
 
 ---
 
-## 12. 故障排查
+## 13. 故障排查
 
 **工具调用无响应**
 确认客户端传的是绝对路径，且 `rust_ASC mcp` 单独运行不报错：
@@ -396,9 +496,10 @@ echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{
 | 字段 | 类型 | 必填 |
 |---|---|---|
 | `apk_path` | string | 是 |
-| `class_name` | string | 是 |
+| `class_name` | string | 是（点号类名或 Dalvik 描述符） |
 | `thread` | int | 否 |
 | `output` | string | 否 |
+| `focus` | string | 否（大小写敏感子串，只留命中方法） |
 
 ### listclass
 | 字段 | 类型 | 必填 |

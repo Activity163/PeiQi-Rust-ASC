@@ -28,6 +28,9 @@ struct GetClass {
     thread: Option<usize>,
     /// Optional source output file. Existing files are overwritten. Content is also returned.
     output: Option<String>,
+    /// Case sensitive substring. Keeps only methods whose body contains it; the header and fields stay.
+    #[allow(dead_code)] // read from raw JSON in server::dispatch
+    focus: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -191,8 +194,7 @@ pub(super) fn tools() -> Vec<Tool> {
     vec![
         read_only_tool::<GetClass>(
             "getclass",
-            "Decompile one APK class to Java-like source. Returns the full source for one class; \
-             use this after search/listclass to inspect a specific implementation.",
+            "Decompile one APK class. Pass `focus` to keep only methods whose body mentions that string.",
         ),
         read_only_tool::<ListClass>(
             "listclass",

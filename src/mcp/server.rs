@@ -6,8 +6,9 @@ use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler};
 use serde_json::Value;
 
-use super::schema;
+use super::focus;
 use super::overview;
+use super::schema;
 
 /// Hints the arguments that change a call's side effects, so annotations can be
 /// computed per request instead of being fixed per tool.
@@ -98,16 +99,36 @@ fn dispatch(name: &str, args: Value) -> Result<String, String> {
             .get(OUTPUT_ARG)
             .and_then(Value::as_str)
             .map(str::to_owned);
+        let focus = args
+            .get("focus")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
         let query = schema::Query::parse(name, args)?.without_output();
         let stdout = schema::execute(query.into_args())?;
+
+        // Focus is applied before writing so an `output` file holds exactly
+        // what the response would have contained.
+        let (body, focused) = match focus {
+            Some(needle) => {
+                let focused = focus::apply(&stdout, &needle);
+                (focused.text.clone(), Some(focused))
+            }
+            None => (stdout, None),
+        };
+
         if let Some(path) = output {
-            schema::write_text(&path, &stdout)?;
-            return Ok(format!(
-                "written: {path}\nbytes: {}\n",
-                stdout.len()
-            ));
+            schema::write_text(&path, &body)?;
+            let mut report = format!("written: {path}\nbytes: {}\n", body.len());
+            if let Some(focused) = &focused {
+                report.push_str(&format!(
+                    "matched_methods: {}\ndropped_methods: {}\n",
+                    focused.matched_methods, focused.dropped_methods
+                ));
+            }
+            return Ok(report);
         }
-        return Ok(stdout);
+        return Ok(body);
     }
 
     debug_assert!(LIST_TOOLS.contains(&name));
@@ -121,7 +142,10 @@ fn dispatch(name: &str, args: Value) -> Result<String, String> {
     // Always collect the body: the MCP layer decides between paging, spilling,
     // and writing to a caller-supplied path, and each needs the full text.
     let query = schema::Query::parse(name, args)?.without_output();
-    let stdout = schema::execute(query.into_args())?;
+    let query_args = query.into_args();
+    // Fingerprint before executing so a spill file name reflects the query.
+    let query_fingerprint = fingerprint(&query_args);
+    let stdout = schema::execute(query_args)?;
 
     // Full-result modes first: an explicit `output` always writes everything.
     if let Some(path) = output {
@@ -138,7 +162,7 @@ fn dispatch(name: &str, args: Value) -> Result<String, String> {
     // A single page can still be enormous when individual entries are long
     // (deep string literals), so spill in that case too.
     if schema::should_spill(&page) {
-        let path = spill_path(name);
+        let path = spill_path(&name, &query_fingerprint);
         schema::write_text(&path, &stdout)?;
         return Ok(format!(
             "total: {}\nwritten: {path}\nbytes: {}\nnote: the result was larger than the inline \
@@ -152,9 +176,25 @@ fn dispatch(name: &str, args: Value) -> Result<String, String> {
     Ok(page)
 }
 
-/// Deterministic spill location so repeated calls do not litter unique temp
-/// files. One file per tool keeps concurrent tools from clobbering each other.
-fn spill_path(tool: &str) -> String {
+/// Stable fingerprint of the arguments that determine a listing's content.
+///
+/// Spill files are keyed by this so two concurrent calls to the same tool with
+/// different queries do not overwrite each other. `DefaultHasher` is not
+/// guaranteed stable across Rust releases, but the name only needs to be unique
+/// within one process lifetime, which is all a temp file requires.
+fn fingerprint(args: &[std::ffi::OsString]) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for arg in args {
+        arg.hash(&mut hasher);
+    }
+    format!("{:016x}", hasher.finish())
+}
+
+/// Deterministic spill location for one tool and query.
+fn spill_path(tool: &str, fingerprint: &str) -> String {
     let dir = std::env::temp_dir().join("rust_ASC");
-    dir.join(format!("{tool}.txt")).display().to_string()
+    dir.join(format!("{tool}-{fingerprint}.txt"))
+        .display()
+        .to_string()
 }

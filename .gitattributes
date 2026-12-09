@@ -5,3 +5,12 @@
 
 # Keep the PowerShell helper scripts CRLF as Windows tooling expects.
 *.ps1 text eol=crlf
+
+# Source and docs are stored with LF so diffs stay clean across platforms and
+# the doc files read identically on Linux. Windows checkouts still get CRLF in
+# the working tree unless core.autocrlf is off.
+*.rs   text eol=lf
+*.md   text eol=lf
+*.toml text eol=lf
+*.yml  text eol=lf
+*.json text eol=lf

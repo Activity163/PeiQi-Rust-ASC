@@ -46,7 +46,25 @@ impl AscHandler {
 
     fn _format_method(&self, dex: &DEX, midx: usize) -> String {
         let method = dex.get_method(midx as u32);
-        format!("{}->{}", method.cls().fullname, method.name())
+        format!(
+            "{}->{}{}",
+            method.cls().fullname,
+            method.name(),
+            Self::_format_signature(dex, &method)
+        )
+    }
+
+    /// Build the Dalvik parameter/return suffix for a method, e.g.
+    /// `(Landroid/os/Bundle;)V`, so overloads stay distinguishable.
+    ///
+    /// Without this, `findrefs` reported `Lcom/x/Y;-><init>`, which cannot be
+    /// mapped back to a single method and made chaining into `getclass`
+    /// guesswork.
+    fn _format_signature(dex: &DEX, method: &crate::asc_core::utils::tinydex::DexMethod) -> String {
+        let proto = method.prototype();
+        let params = proto.parameters_type().join("");
+        let ret = dex.get_type(proto.return_type_idx).descriptor;
+        format!("({params}){ret}")
     }
 
     fn _format_matched_name(&self, dex: &DEX, find_type: &str, idx: usize) -> String {
@@ -55,7 +73,12 @@ impl AscHandler {
             "type" => dex.get_type(idx as u32).descriptor,
             "method" => {
                 let method = dex.get_method(idx as u32);
-                format!("{}->{}", method.cls().fullname, method.name())
+                format!(
+                    "{}->{}{}",
+                    method.cls().fullname,
+                    method.name(),
+                    Self::_format_signature(dex, &method)
+                )
             }
             _ => {
                 // field
