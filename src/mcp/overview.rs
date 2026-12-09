@@ -83,10 +83,15 @@ pub(super) fn run(args: Value) -> Result<String, String> {
 
     // A packed APK otherwise looks like a small, healthy app. Say so here,
     // before the caller spends round trips on classes that cannot be read.
+    //
+    // Both a signature and a structural confirmation are required: an SDK that
+    // happens to share a packer's package name must not condemn a readable app.
     if let Some(detected) = packer::detect(&class_lines, &libs) {
         let components = manifest_components(&manifest);
         let missing = packer::missing_component_share(&components, &class_lines);
-        out.push_str(&packer::warning(&detected, class_lines.len(), missing));
+        if packer::code_is_hidden(&class_lines, missing) {
+            out.push_str(&packer::warning(&detected, class_lines.len(), missing));
+        }
     }
 
     Ok(out)

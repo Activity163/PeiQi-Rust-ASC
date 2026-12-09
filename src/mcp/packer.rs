@@ -24,6 +24,11 @@ pub(crate) struct Detected {
 ///
 /// Prefixes are matched against the class list. These are the stub packages a
 /// packer ships unconditionally, so their presence means the packer is in use.
+///
+/// Only prefixes belonging exclusively to a packer's loader belong here. An SDK
+/// that merely protects something is not a packer: `com/baidu/protect` is a face
+/// encryption module whose four classes sit alongside a fully readable app, and
+/// listing it here produced a false "packed" verdict on a 41k class build.
 const CLASS_SIGNATURES: &[(&str, &str)] = &[
     ("com/netease/dexshell", "NetEase Yidun (dexshell)"),
     ("com/netease/nis", "NetEase Yidun (NIS)"),
@@ -31,28 +36,25 @@ const CLASS_SIGNATURES: &[(&str, &str)] = &[
     ("com/tencent/bugly/legu", "Tencent Legu"),
     ("com/qihoo/util", "Qihoo 360 Jiagu"),
     ("com/stub/StubApp", "Qihoo 360 Jiagu"),
-    ("com/baidu/protect", "Baidu Protect"),
     ("com/ali/mobisecenhance", "Alibaba AliProguard"),
     ("com/taobao/wireless/security", "Alibaba SecurityGuard"),
     ("com/secneo/apkwrapper", "SecNeo"),
-    ("com/shell/", "generic shell stub"),
     ("s/h/e/l/l", "Ijiami (aliased)"),
     ("com/ijiami", "Ijiami"),
     ("com/bangcle", "Bangcle"),
     ("com/nqshield", "NQ Shield"),
     ("com/edog", "Edog"),
-    ("com/kdp", "KDP"),
     ("com/kehanc", "Kehanc"),
-    ("com/vmad", "VMProtect-Android"),
 ];
 
 /// Native libraries shipped by packers. Unlike class prefixes these can appear
 /// in unhardened apps that merely embed an SDK, so they count as supporting
 /// evidence rather than proof on their own.
+///
+/// libmaparmor/libpanglearmor are ByteDance ad SDK obfuscation, not a loader,
+/// and a generic name like `libapp.so` matches half the ecosystem.
 const LIB_SIGNATURES: &[(&str, &str)] = &[
     ("libnenn.so", "NetEase Yidun"),
-    ("libmaparmor.so", "NetEase Yidun (map armor)"),
-    ("libpanglearmor.so", "ByteDance Pangle armor"),
     ("libjiagu.so", "Qihoo 360 Jiagu"),
     ("libjiagu_art.so", "Qihoo 360 Jiagu"),
     ("libjiagu_x86.so", "Qihoo 360 Jiagu"),
@@ -68,7 +70,6 @@ const LIB_SIGNATURES: &[(&str, &str)] = &[
     ("libsgmain.so", "Alibaba SecurityGuard"),
     ("libsgsecuritybody.so", "Alibaba SecurityGuard"),
     ("libnesec.so", "NetEase Yidun"),
-    ("libapp.so", "generic packer"),
 ];
 
 /// Class prefixes that are packer runtime, not app code. Used to explain a low
@@ -85,12 +86,15 @@ const RUNTIME_PREFIXES: &[&str] = &[
 ///
 /// `classes` are Dalvik descriptors (`Lcom/x/Y;`), `libs` are normalized
 /// `libfoo.so (arm64-v8a)` entries from the archive.
+///
+/// A matched signature only raises suspicion. Packing means the code is not
+/// there, so the caller supplies the structural verdict and a signature hit is
+/// discarded when the app's own code is plainly present. Without that check a
+/// stray SDK class can condemn a perfectly readable 41k class build.
 pub(crate) fn detect(classes: &[&str], libs: &[String]) -> Option<Detected> {
     let mut evidence = Vec::new();
     let mut name: Option<&'static str> = None;
 
-    // Class prefixes are authoritative: a packer's stub package in the DEX
-    // means the app is wrapped, no matter what else is present.
     for (prefix, packer) in CLASS_SIGNATURES {
         let needle = format!("L{prefix}");
         let hits = classes
@@ -113,6 +117,41 @@ pub(crate) fn detect(classes: &[&str], libs: &[String]) -> Option<Detected> {
 
     name.map(|name| Detected { name, evidence })
 }
+
+/// Decide whether the DEX actually hides its code, independent of signatures.
+///
+/// A packer leaves a stub: a small DEX whose classes are almost all packer
+/// runtime, while the manifest still declares a normal number of components.
+/// A real app, even a heavily obfuscated one, defines the classes it declares.
+///
+/// `missing` is [`missing_component_share`]; `None` means the manifest declared
+/// no components, which tells us nothing.
+pub(crate) fn code_is_hidden(classes: &[&str], missing: Option<usize>) -> bool {
+    // A stub loader is tiny. Any app with thousands of classes carries real
+    // code simply by volume, since a stub that large serves no purpose.
+    if classes.len() > STUB_CLASS_CEILING {
+        return false;
+    }
+    // The decisive signal: the manifest promises components and the DEX has
+    // not got them. A normal app misses only a handful.
+    if missing.is_some_and(|share| share >= MISSING_COMPONENT_THRESHOLD) {
+        return true;
+    }
+    // Without a component verdict, a DEX that is nearly all packer runtime is
+    // still a stub: there is nothing else in it to read.
+    classes.len() < STUB_CLASS_CEILING && runtime_share(classes) >= RUNTIME_SHARE_THRESHOLD
+}
+
+/// Above this class count a build cannot be a stub loader. Chosen well below
+/// the smallest real app in the test corpus (14116) and well above a stub (83).
+const STUB_CLASS_CEILING: usize = 2000;
+
+/// Percentage of declared components that must be absent to call it packed.
+const MISSING_COMPONENT_THRESHOLD: usize = 80;
+
+/// Percentage of the class list that must be packer runtime, when the manifest
+/// gives no component verdict.
+const RUNTIME_SHARE_THRESHOLD: usize = 60;
 
 /// How much of the class list is packer runtime rather than app code, as a
 /// percentage. A high share is strong circumstantial evidence even when no
@@ -251,5 +290,65 @@ mod tests {
     #[test]
     fn empty_component_list_reports_none_instead_of_zero() {
         assert_eq!(missing_component_share(&[], &[]), None);
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    /// The false positive that motivated `code_is_hidden`: a 40959 class app
+    /// shipping `com/baidu/protect/crypto/facect` (four face-encryption
+    /// classes) plus ad-SDK libraries was reported as packed.
+    #[test]
+    fn face_encryption_sdk_does_not_condemn_a_readable_app() {
+        let classes = vec![
+            "Lcom/baidu/protect/crypto/facect/Cipher;",
+            "Lcom/baidu/protect/crypto/facect/BuildConfig;",
+            "Lcom/baidu/gamebooster/MainActivity;",
+            "Lcom/baidu/gamebooster/SplashActivity;",
+        ];
+        let libs = vec!["libmaparmor.so (arm64-v8a)".to_owned()];
+        // Post-fix the signature no longer matches at all.
+        assert!(detect(&classes, &libs).is_none());
+    }
+
+    #[test]
+    fn a_large_readable_build_is_never_called_packed() {
+        // Volume alone rules out a stub, whatever the manifest says.
+        let classes: Vec<String> = (0..5000)
+            .map(|i| format!("Lcom/netease/dexshell/C{i};"))
+            .collect();
+        let refs: Vec<&str> = classes.iter().map(String::as_str).collect();
+        assert!(!code_is_hidden(&refs, Some(100)));
+    }
+
+    #[test]
+    fn a_stub_dex_with_missing_components_is_packed() {
+        let classes = vec![
+            "Lcom/netease/dexshell/ProxyApplication;",
+            "Lcom/netease/dexshell/Utils;",
+        ];
+        assert!(code_is_hidden(&classes, Some(100)));
+    }
+
+    #[test]
+    fn small_dex_with_no_component_verdict_needs_runtime_dominance() {
+        // Two stub classes out of two: nothing else to read, so it is a stub.
+        let stub = vec![
+            "Lcom/netease/dexshell/ProxyApplication;",
+            "Lcom/netease/dexshell/Utils;",
+        ];
+        assert!(code_is_hidden(&stub, None));
+
+        // Same size, but the classes are ordinary app code.
+        let normal = vec!["Lcom/example/MainActivity;", "Lcom/example/Util;"];
+        assert!(!code_is_hidden(&normal, None));
+    }
+
+    #[test]
+    fn ordinary_app_claims_are_not_overridden() {
+        let classes = vec!["Lcom/example/MainActivity;", "Lcom/example/Util;"];
+        assert!(!code_is_hidden(&classes, Some(0)));
     }
 }
